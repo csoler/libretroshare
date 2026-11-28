@@ -58,6 +58,7 @@ static const uint32_t INTERVAL_BETWEEN_DEBUG_DUMP        = 4 ;
 #endif
 static const uint32_t INTERVAL_BETWEEN_VPIDS_SANITY_CHECK  =  5 ; // check vpids anyway every 60 secs, to discard unused ones.
 static const uint32_t INTERVAL_BEFORE_VPID_IS_ASSUMED_DEAD = 25 ; // a vpid is supposed to be kept alive. If nothing happens for 25 secs, we just don't used it.
+static const rstime_t INTERVAL_BETWEEN_TUNNEL_REDIGG       = 60 ; // min delay between two forced re-diggs of the same client side tunnel.
 
 static std::string GXS_TUNNEL_APP_NAME = "GxsTunnels" ;
 
@@ -222,7 +223,12 @@ void p3GxsTunnelService::updateTunnels()
 
             // 1 - Remove any tunnel that was remotely closed, since we cannot use it anymore.
 
-            if(tunnel.last_contact + 20 < now)
+            // Only server side tunnels are removed here. A client side tunnel (one that local services asked for) has
+            // last_contact set when it is requested, and digging a turtle tunnel often takes more than 20 secs: removing
+            // it would lose the services waiting for it, and the re-digging below could never happen. Client services
+            // remove their tunnels with closeExistingTunnel().
+
+            if(tunnel.last_contact + 20 < now && tunnel.local_services.empty())
             {
                 std::cerr << " not used for " << now - tunnel.last_contact << " secs. Removing this tunnel." << std::endl;
 
@@ -263,8 +269,15 @@ void p3GxsTunnelService::updateTunnels()
             }
             // 2 - re-digg client side tunnels for which all vpids have died out
 
-            if(tunnel.last_contact+20+GXS_TUNNEL_KEEP_ALIVE_TIMEOUT < now && !tunnel.local_services.empty())
+            // updateTunnels() runs every few seconds and every time the vpids change. Re-digging on each pass would replace
+            // the virtual peers before their DH handshake can finish (and every re-digg changes the vpids again), so a tunnel
+            // that is still being established would never come up. Re-digg at most once per INTERVAL_BETWEEN_TUNNEL_REDIGG.
+
+            if(tunnel.last_contact+20+GXS_TUNNEL_KEEP_ALIVE_TIMEOUT < now && !tunnel.local_services.empty()
+                    && tunnel.last_redigg_TS + INTERVAL_BETWEEN_TUNNEL_REDIGG < now)
             {
+                tunnel.last_redigg_TS = now ;
+
 #ifdef DEBUG_GXS_TUNNEL_MANAGEMENT
                 std::cerr << "(II) GxsTunnelService:: connection interrupted with peer and acting as client. Re-digging tunnels." << std::endl;
 #endif
@@ -1657,25 +1670,47 @@ bool p3GxsTunnelService::locked_sendEncryptedTunnelData(RsGxsTunnelItem *item)
 #endif
     
     std::map<RsGxsTunnelId,GxsTunnelPeerInfo>::iterator it = _gxs_tunnel_contacts.find(tunnel_id) ;
+    RsPeerId virtual_peer_id ;
 
-	if(it == _gxs_tunnel_contacts.end())
+    if(it != _gxs_tunnel_contacts.end() && it->second.status == GxsTunnelStatus::CAN_TALK)
+    {
+        it->second.total_sent += rssize ;	// counts the size of clear data that is sent
+        virtual_peer_id = it->second.preferred_virtual_peer_id ;
+    }
+    else if(dynamic_cast<RsGxsTunnelStatusItem*>(item) != nullptr)
+    {
+        // Handshake. A tunnel only becomes CAN_TALK when the first encrypted item (the ACK sent after the DH exchange)
+        // is received from the other side (see handleIncomingItem()). Until then the client side has the tunnel in
+        // TUNNEL_DN state and the server side has no tunnel at all, so if both sides run this code, neither ACK could
+        // ever be sent and the tunnel would never come up. Status items are therefore sent through any virtual peer of
+        // this tunnel whose DH session is done.
+
+        for(auto vit = _gxs_tunnel_virtual_peer_ids.begin();vit != _gxs_tunnel_virtual_peer_ids.end();++vit)
+            if(vit->second.tunnel_id == tunnel_id && vit->second.status == GxsTunnelVirtualPeerIdStatus::DH_DONE)
+            {
+                virtual_peer_id = vit->first ;
+                break ;
+            }
+
+        if(virtual_peer_id.isNull())
+        {
+#ifdef DEBUG_GXS_TUNNEL_TRAFFIC
+            std::cerr << "  No virtual peer with a concluded DH session for tunnel id " << tunnel_id << ". Cannot send status item yet." << std::endl;
+#endif
+            return false;
+        }
+    }
+    else
 	{
 #ifdef DEBUG_GXS_TUNNEL_TRAFFIC
-        std::cerr << "  Cannot find tunnel info for tunnel id " << tunnel_id << ". Cannot send message!" << std::endl;
+        if(it == _gxs_tunnel_contacts.end())
+            std::cerr << "  Cannot find tunnel info for tunnel id " << tunnel_id << ". Cannot send message!" << std::endl;
+        else
+            std::cerr << "(EE) Cannot talk to tunnel id " << tunnel_id << ". Tunnel status is: " << static_cast<int>(it->second.status) << std::endl;
 #endif
 		return false;
 	}
-    if(it->second.status != GxsTunnelStatus::CAN_TALK)
-	{
-#ifdef DEBUG_GXS_TUNNEL_TRAFFIC
-        std::cerr << "(EE) Cannot talk to tunnel id " << tunnel_id << ". Tunnel status is: " << static_cast<int>(it->second.status) << std::endl;
-#endif
-		return false;
-	}
 
-    it->second.total_sent += rssize ;	// counts the size of clear data that is sent
-    
-    RsPeerId virtual_peer_id = it->second.preferred_virtual_peer_id ;
     auto it2 = _gxs_tunnel_virtual_peer_ids.find(virtual_peer_id);
 
     if(it2 == _gxs_tunnel_virtual_peer_ids.end())
