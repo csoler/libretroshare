@@ -215,21 +215,24 @@ Expression *LinearizedExpression::toExpr(const LinearizedExpression& e)
     return toExpr(e,i,j,k) ;
 }
 
-void LinearizedExpression::readStringExpr(const LinearizedExpression& e,int& n_ints,int& n_strings,std::list<std::string>& strings,bool& b,StringOperator& op) 
+bool LinearizedExpression::readStringExpr(const LinearizedExpression& e,int& n_ints,int& n_strings,std::list<std::string>& strings,bool& b,StringOperator& op) 
 {
     strings.clear();
-    if(n_ints + 2 >= (int)e._ints.size()) {
-        b = false;
-        op = static_cast<StringOperator>(0);
-        return;
-    }
+    if(n_ints + 2 >= (int)e._ints.size())
+        return false;
+
     op = static_cast<StringOperator>(e._ints[n_ints++]) ;
     b = e._ints[n_ints++] ;
     int n = e._ints[n_ints++] ;
-    if(n < 0 || n_strings + n > (int)e._strings.size())
-        return;
+
+    // n comes from the network: compare without adding to it, which could overflow.
+    if(n < 0 || n > (int)e._strings.size() - n_strings)
+        return false;
+
     for(int i=0;i<n;++i)
         strings.push_back(e._strings[n_strings++]) ;
+
+    return true;
 }
 
 std::string LinearizedExpression::GetStrings()
@@ -282,7 +285,9 @@ Expression *LinearizedExpression::toExpr(const LinearizedExpression& e,int& n_to
         StringOperator op ;
         bool b ;
 
-        readStringExpr(e,n_ints,n_strings,strings,b,op) ;
+        if(!readStringExpr(e,n_ints,n_strings,strings,b,op))
+            return nullptr;
+
         return new HashExpression(op,strings) ;
     }
     case EXPR_NAME:	{
@@ -290,7 +295,8 @@ Expression *LinearizedExpression::toExpr(const LinearizedExpression& e,int& n_to
         StringOperator op ;
         bool b ;
 
-        readStringExpr(e,n_ints,n_strings,strings,b,op) ;
+        if(!readStringExpr(e,n_ints,n_strings,strings,b,op))
+            return nullptr;
 
         return new NameExpression(op,strings,b) ;
     }
@@ -299,7 +305,8 @@ Expression *LinearizedExpression::toExpr(const LinearizedExpression& e,int& n_to
         StringOperator op ;
         bool b ;
 
-        readStringExpr(e,n_ints,n_strings,strings,b,op) ;
+        if(!readStringExpr(e,n_ints,n_strings,strings,b,op))
+            return nullptr;
 
         return new ExtExpression(op,strings,b) ;
     }
@@ -308,7 +315,8 @@ Expression *LinearizedExpression::toExpr(const LinearizedExpression& e,int& n_to
         StringOperator op ;
         bool b ;
 
-        readStringExpr(e,n_ints,n_strings,strings,b,op) ;
+        if(!readStringExpr(e,n_ints,n_strings,strings,b,op))
+            return nullptr;
 
         return new ExtExpression(op,strings,b) ;
     }
@@ -318,6 +326,13 @@ Expression *LinearizedExpression::toExpr(const LinearizedExpression& e,int& n_to
 
         Expression *e1 = toExpr(e,n_tok,n_ints,n_strings) ;
         Expression *e2 = toExpr(e,n_tok,n_ints,n_strings) ;
+
+        if(!e1 || !e2)
+        {
+            delete e1;
+            delete e2;
+            return nullptr;
+        }
 
         return new CompoundExpression(op,e1,e2) ;
     }
