@@ -284,6 +284,7 @@ uint32_t PGPKeyManagement::compute24bitsCRC(unsigned char *octets, size_t len)
 }
 
 bool PGPKeyManagement::parsePGPPublicKey(const unsigned char *keydata, size_t keylen, PGPKeyInfo& info)
+try
 {
 #ifdef DEBUG_PGPUTIL
     std::cerr << "Total size: " << keylen << std::endl;
@@ -304,6 +305,12 @@ bool PGPKeyManagement::parsePGPPublicKey(const unsigned char *keydata, size_t ke
         std::cerr << "(EE) Parsing error in PGP public key. Expected a public key tag (6). Found " << (int)packet_tag << " instead." << std::endl;
         return false;
     }
+    if(packet_length > static_cast<size_t>(data_end - data))
+    {
+        std::cerr << "(EE) Parsing error in PGP public key. The key packet is larger than the data." << std::endl;
+        return false;
+    }
+
     librs::crypto::HashStream H(librs::crypto::HashStream::SHA1);
 
     H << (uint8_t)0x99;	// RFC_4880
@@ -318,8 +325,6 @@ bool PGPKeyManagement::parsePGPPublicKey(const unsigned char *keydata, size_t ke
 
     memcpy(info.fingerprint, hash.toByteArray(),hash.SIZE_IN_BYTES);
 
-    if(packet_length > static_cast<uint32_t>(data_end - data))
-        return false;
     data += packet_length;
 
     // Read user ID.
@@ -332,6 +337,12 @@ bool PGPKeyManagement::parsePGPPublicKey(const unsigned char *keydata, size_t ke
         return false;
     }
 
+    if(packet_length > static_cast<size_t>(data_end - data))
+    {
+        std::cerr << "(EE) Parsing error in PGP public key. The user ID packet is larger than the data." << std::endl;
+        return false;
+    }
+
     info.user_id.clear();
 
     for(uint32_t i=0;i<packet_length;++i)
@@ -339,7 +350,16 @@ bool PGPKeyManagement::parsePGPPublicKey(const unsigned char *keydata, size_t ke
 
     return true ;
 }
+catch(const std::exception& e)
+{
+    RsWarn() << "Cannot parse PGP public key: " << e.what() << std::endl;
+    return false ;
+}
+
+// The packet readers throw on malformed input. The callers run in service threads and in the OpenSSL verify
+// callback, where nothing catches exceptions, so they are turned into a parsing failure here.
 bool PGPKeyManagement::parseSignature(const unsigned char *signature, size_t sign_len, PGPSignatureInfo& info)
+try
 {
     unsigned char *data = (unsigned char *)signature ;
     const unsigned char* data_end = signature + sign_len ;
@@ -383,7 +403,12 @@ bool PGPKeyManagement::parseSignature(const unsigned char *signature, size_t sig
    
     while(true) 
     {
-	    int subpacket_size = PGPKeyParser::read_125Size(data, data_end) ; // following RFC4880
+	    uint32_t subpacket_size = PGPKeyParser::read_125Size(data, data_end) ; // following RFC4880
+
+	    // The size includes the type byte, and the whole sub-packet must fit in what remains.
+	    if(subpacket_size < 1 || subpacket_size > static_cast<size_t>(data_end - data))
+		    return false ;
+
 	    uint8_t subpacket_type = data[0] ; data+=1 ;
 
 #ifdef DEBUG_PGPUTIL
@@ -432,6 +457,11 @@ bool PGPKeyManagement::parseSignature(const unsigned char *signature, size_t sig
     // non hashed sub-packets are ignored for now. 
     
     return issuer_found ;
+}
+catch(const std::exception& e)
+{
+    RsWarn() << "Cannot parse PGP signature: " << e.what() << std::endl;
+    return false ;
 }
 
 // Throws if fewer than n bytes remain in [data, data_end). Used by the packet
